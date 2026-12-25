@@ -783,7 +783,7 @@
   <!-- Temporary Session Warning -->
   <div class="offline-warning no-print">
     <span>⚠</span>
-    <span>Data is stored temporarily in browser memory only. Refreshing or closing this page before exporting will lose session data.</span>
+    <span>Session auto-saves temporarily on this device (safe against phone calls & reloads) until you tap Close Session.</span>
   </div>
 
   <!-- Header -->
@@ -955,7 +955,9 @@
           <button type="button" id="previewPdfReportBtn" class="btn btn-outline">Preview PDF</button>
           <button type="button" id="downloadPdfBtn" class="btn btn-gold">Download PDF Report</button>
           <button type="button" id="sharePdfBtn" class="btn btn-navy">Share Report as PDF</button>
-          <button type="button" id="downloadCsvBtn" class="btn btn-navy">Download CSV Data</button>
+          <button type="button" id="downloadWordBtn" class="btn btn-navy">Download Word (.doc)</button>
+          <button type="button" id="downloadExcelBtn" class="btn btn-navy">Download Excel (.xls)</button>
+          <button type="button" id="downloadCsvBtn" class="btn btn-outline">Download CSV</button>
           <button type="button" id="printReportBtn" class="btn btn-outline">Print Report</button>
           <button type="button" id="closeSessionBtn" class="btn btn-danger">Close Session</button>
         </div>
@@ -1124,8 +1126,86 @@
         filterBowlerId: "",
         reportBand: 1,
         pendingCoords: null,
-        renameTargetId: null
+        renameTargetId: null,
+        currentView: "viewSetup"
       };
+
+      const STORAGE_KEY = "bpt_active_session_v1";
+
+      function saveSessionBackup() {
+        try {
+          if (!state.session.name && state.bowlers.length === 0 && state.deliveries.length === 0) {
+            localStorage.removeItem(STORAGE_KEY);
+            return;
+          }
+          const payload = {
+            session: state.session,
+            bowlers: state.bowlers,
+            deliveries: state.deliveries,
+            nextBowlerSeq: state.nextBowlerSeq,
+            hand: state.hand,
+            gridInterval: state.gridInterval,
+            reportBand: state.reportBand,
+            currentView: state.currentView
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+        } catch (err) {
+          // Ignore storage quota or private-mode errors
+        }
+      }
+
+      function clearSessionBackup() {
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+        } catch (err) {}
+      }
+
+      function restoreSessionBackup() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return false;
+          const saved = JSON.parse(raw);
+          if (!saved || !saved.session || !saved.bowlers) return false;
+
+          state.session = saved.session;
+          state.bowlers = saved.bowlers;
+          state.deliveries = saved.deliveries || [];
+          state.nextBowlerSeq = saved.nextBowlerSeq || (state.bowlers.length + 1);
+          state.hand = saved.hand || "RHB";
+          state.gridInterval = saved.gridInterval || 1;
+          state.reportBand = saved.reportBand || 1;
+          state.currentView = saved.currentView || "viewSetup";
+
+          if (state.session.name) {
+            document.getElementById("sessionName").value = state.session.name;
+            document.getElementById("sessionDate").value = state.session.date || "";
+            document.getElementById("sessionVenue").value = state.session.venue || "";
+            document.getElementById("headerSessionMeta").textContent =
+              `${state.session.name} • ${state.session.date} • ${state.session.venue}`;
+          }
+
+          renderSetupBowlers();
+          populateBowlerFilter();
+          syncHandButtons(state.hand);
+          document.querySelectorAll("#gridSegment button").forEach(b => {
+            b.classList.toggle("active", Number(b.getAttribute("data-grid")) === state.gridInterval);
+          });
+          document.getElementById("reportBandSelect").value = String(state.reportBand);
+
+          if (state.currentView === "viewSession" && state.bowlers.length > 0) {
+            updateActiveSessionUI();
+            showView("viewSession");
+            document.getElementById("lastDeliveryToast").textContent =
+              `Session restored (${state.deliveries.length} deliveries safe).`;
+          } else if (state.currentView === "viewReport" && state.bowlers.length > 0) {
+            renderReport();
+            showView("viewReport");
+          }
+          return true;
+        } catch (err) {
+          return false;
+        }
+      }
 
       // Default session date to today
       const dateInput = document.getElementById("sessionDate");
@@ -1135,9 +1215,11 @@
       // VIEW & HELPER UTILITIES
       // ============================================================
       function showView(viewId) {
+        state.currentView = viewId;
         document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
         const target = document.getElementById(viewId);
         if (target) target.classList.add("active");
+        saveSessionBackup();
         window.scrollTo({ top: 0, behavior: "smooth" });
       }
 
@@ -1545,6 +1627,7 @@
             };
             state.deliveries.push(delivery);
             state.pendingCoords = null;
+            saveSessionBackup();
             document.getElementById("bowlerPickerModal").classList.remove("open");
             document.getElementById("lastDeliveryToast").textContent =
               `Recorded #${delivery.num}: ${delivery.bowlerName} (${delivery.type}) — ${delivery.y.toFixed(2)}m`;
@@ -1567,6 +1650,7 @@
       document.getElementById("undoBtn").addEventListener("click", () => {
         if (state.deliveries.length === 0) return;
         const removed = state.deliveries.pop();
+        saveSessionBackup();
         document.getElementById("lastDeliveryToast").textContent =
           `Removed last delivery (#${removed.num} ${removed.bowlerName}).`;
         updateActiveSessionUI();
@@ -2285,6 +2369,114 @@
         window.print();
       });
 
+      document.getElementById("downloadWordBtn").addEventListener("click", () => {
+        try {
+          const all = state.deliveries;
+          const pace = all.filter(d => d.type === "Pace");
+          const spin = all.filter(d => d.type === "Spin");
+          const overallBands = computeBands(all, state.reportBand);
+
+          const bandRowsHtml = overallBands.map(b =>
+            `<tr><td>${b.label}</td><td>${b.count}</td><td>${b.pct.toFixed(1)}%</td></tr>`
+          ).join("");
+
+          const bowlersHtml = state.bowlers.map(b => {
+            const bd = all.filter(d => d.bowlerId === b.id);
+            const bdRhb = bd.filter(d => d.hand === "RHB");
+            const bdLhb = bd.filter(d => d.hand === "LHB");
+            const bBands = computeBands(bd, state.reportBand);
+            const rhbBands = computeBands(bdRhb, state.reportBand);
+            const lhbBands = computeBands(bdLhb, state.reportBand);
+            const rows = bBands.map(band => {
+              const rb = rhbBands.find(x => x.label === band.label) || { count: 0, pct: 0 };
+              const lb = lhbBands.find(x => x.label === band.label) || { count: 0, pct: 0 };
+              return `<tr><td>${band.label}</td><td>${rb.count} (${rb.pct.toFixed(1)}%)</td><td>${lb.count} (${lb.pct.toFixed(1)}%)</td><td>${band.count} (${band.pct.toFixed(1)}%)</td></tr>`;
+            }).join("");
+            return `
+              <h3 style="color:#0B192C;margin-top:18px;">${escapeHtml(b.name)} (${b.type}) — ${bd.length} balls (Avg: ${bd.length ? avgDist(bd).toFixed(2) + "m" : "—"})</h3>
+              <p>RHB: ${bdRhb.length} balls | LHB: ${bdLhb.length} balls</p>
+              <table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse;width:100%;font-size:11pt;">
+                <thead style="background:#0B192C;color:#F0C850;">
+                  <tr><th>Distance Band</th><th>RHB Balls</th><th>LHB Balls</th><th>Total Balls</th></tr>
+                </thead>
+                <tbody>${rows}</tbody>
+              </table>
+            `;
+          }).join("");
+
+          const docHtml = `
+            <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+            <head><meta charset="utf-8"><title>${escapeHtml(state.session.name)} Report</title></head>
+            <body style="font-family:Arial,sans-serif;color:#0B192C;">
+              <h1 style="margin-bottom:4px;">Bowling Practice Tracker</h1>
+              <p style="margin-top:0;color:#9e7e1b;"><strong>By Thamal Hathurusinghe</strong></p>
+              <p><strong>Session:</strong> ${escapeHtml(state.session.name)} | <strong>Date:</strong> ${escapeHtml(state.session.date)} | <strong>Venue:</strong> ${escapeHtml(state.session.venue)}</p>
+              <h2>Overall Summary</h2>
+              <p>Total Deliveries: <strong>${all.length}</strong> | Bowlers: <strong>${state.bowlers.length}</strong> | Pace: <strong>${pace.length}</strong> | Spin: <strong>${spin.length}</strong> | Avg Distance: <strong>${all.length ? avgDist(all).toFixed(2) + "m" : "—"}</strong></p>
+              <table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse;width:100%;font-size:11pt;">
+                <thead style="background:#0B192C;color:#F0C850;">
+                  <tr><th>Pitching Distance</th><th>Balls</th><th>Percentage</th></tr>
+                </thead>
+                <tbody>${bandRowsHtml}</tbody>
+              </table>
+              <h2>Individual Bowler Reports (RHB & LHB)</h2>
+              ${bowlersHtml}
+            </body></html>
+          `;
+
+          const blob = new Blob([docHtml], { type: "application/msword" });
+          const safeName = (state.session.name || "bowling_session").replace(/[^a-z0-9-_]+/gi, "_");
+          triggerBlobDownload(blob, `${safeName}_${state.session.date || "report"}.doc`);
+          showReportNotice(`Downloaded ${safeName}_${state.session.date || "report"}.doc (Word).`);
+        } catch (err) {
+          showReportNotice("Could not generate Word report.", true);
+        }
+      });
+
+      document.getElementById("downloadExcelBtn").addEventListener("click", () => {
+        try {
+          const all = state.deliveries;
+          const rows = all.map(d => `
+            <tr>
+              <td>${d.num}</td>
+              <td>${escapeHtml(d.timestamp)}</td>
+              <td>${escapeHtml(state.session.name)}</td>
+              <td>${escapeHtml(state.session.date)}</td>
+              <td>${escapeHtml(state.session.venue)}</td>
+              <td>${escapeHtml(d.bowlerName)}</td>
+              <td>${escapeHtml(d.bowlerId)}</td>
+              <td>${escapeHtml(d.type)}</td>
+              <td>${escapeHtml(d.hand)}</td>
+              <td>${d.x.toFixed(2)}</td>
+              <td>${d.y.toFixed(2)}</td>
+            </tr>
+          `).join("");
+
+          const xlsHtml = `
+            <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
+            <head><meta charset="utf-8"></head>
+            <body>
+              <table border="1">
+                <thead>
+                  <tr style="background:#0B192C;color:#F0C850;font-weight:bold;">
+                    <th>Delivery #</th><th>Timestamp</th><th>Session Name</th><th>Date</th><th>Venue</th>
+                    <th>Bowler Name</th><th>Bowler ID</th><th>Bowling Type</th><th>Batting Hand</th><th>X (m)</th><th>Y (m)</th>
+                  </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </body></html>
+          `;
+
+          const blob = new Blob([xlsHtml], { type: "application/vnd.ms-excel" });
+          const safeName = (state.session.name || "bowling_session").replace(/[^a-z0-9-_]+/gi, "_");
+          triggerBlobDownload(blob, `${safeName}_${state.session.date || "report"}.xls`);
+          showReportNotice(`Downloaded ${safeName}_${state.session.date || "report"}.xls (Excel).`);
+        } catch (err) {
+          showReportNotice("Could not generate Excel report.", true);
+        }
+      });
+
       document.getElementById("downloadCsvBtn").addEventListener("click", () => {
         const header = [
           "Delivery #", "Timestamp", "Session Name", "Date", "Venue",
@@ -2333,6 +2525,7 @@
       });
 
       document.getElementById("confirmCloseBtn").addEventListener("click", () => {
+        clearSessionBackup();
         state.session = { name: "", date: "", venue: "" };
         state.bowlers = [];
         state.deliveries = [];
@@ -2351,8 +2544,10 @@
         showView("viewSetup");
       });
 
-      // Initial render
-      renderSetupBowlers();
+      // Auto-restore interrupted session (e.g., after a phone call) or render fresh setup
+      if (!restoreSessionBackup()) {
+        renderSetupBowlers();
+      }
     })();
   </script>
 </body>
